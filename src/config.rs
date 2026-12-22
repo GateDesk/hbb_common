@@ -98,6 +98,79 @@ lazy_static::lazy_static! {
     pub static ref APP_DIR: RwLock<String> = Default::default();
 }
 
+lazy_static::lazy_static! {
+    /// `--config-dir` / `GATEDESK_CONFIG_DIR`: when non-empty it replaces the platform
+    /// default directory (derived from APP_NAME) that holds every config file —
+    /// `GateDesk.toml`, `GateDesk2.toml`, `GateDesk_local.toml`, `peers/`, `icons/`.
+    /// Empty means the default, which is what every existing install uses. Set it once
+    /// before the first `Config::path()` / `Config::file()` read, see `set_config_dir`.
+    pub static ref CONFIG_DIR: RwLock<String> = Default::default();
+}
+
+/// Normalise a `--config-dir` value: trim, expand a leading `~`, resolve a relative
+/// path against the current directory. An empty argument stays empty (default dir).
+fn normalize_config_dir(dir: &str) -> PathBuf {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return PathBuf::new();
+    }
+    let expanded = if dir == "~" {
+        Config::get_home()
+    } else if let Some(rest) = dir.strip_prefix("~/") {
+        Config::get_home().join(rest)
+    } else {
+        PathBuf::from(dir)
+    };
+    if expanded.is_absolute() {
+        expanded
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(expanded)
+    } else {
+        expanded
+    }
+}
+
+/// Override the config root. Must be called before the first `Config` access:
+/// `CONFIG` and `CONFIG2` are lazy statics that resolve their file on first read.
+/// An empty argument restores the platform default.
+pub fn set_config_dir(dir: &str) {
+    let dir = normalize_config_dir(dir);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !dir.as_os_str().is_empty() {
+        // Create it up front so the first write (GateDesk.toml on first launch) and the
+        // IPC parent lookup do not depend on someone else having made the directory.
+        std::fs::create_dir_all(&dir).ok();
+    }
+    *CONFIG_DIR.write().unwrap() = dir.to_string_lossy().to_string();
+}
+
+/// The config root override, `None` while the platform default is in force.
+pub fn config_dir_override() -> Option<PathBuf> {
+    let dir = CONFIG_DIR.read().unwrap();
+    if dir.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(dir.as_str()))
+    }
+}
+
+/// Short stable tag for the override directory, used to keep IPC endpoints apart so
+/// an instance on a custom config root never collides with the default one (or with
+/// another custom root) on the same machine. Empty without an override, so every
+/// default path stays byte-for-byte what it was.
+pub fn config_dir_ipc_tag() -> String {
+    let Some(dir) = config_dir_override() else {
+        return String::new();
+    };
+    // FNV-1a: deterministic across processes and builds, unlike DefaultHasher.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dir.to_string_lossy().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("-{:08x}", hash as u32)
+}
+
 #[cfg(any(target_os = "android", target_os = "ios"))]
 lazy_static::lazy_static! {
     pub static ref APP_HOME_DIR: RwLock<String> = Default::default();
@@ -144,10 +217,11 @@ pub fn is_service_ipc_postfix(postfix: &str) -> bool {
 #[inline]
 fn ipc_parent_dir_for_uid(uid: u32, postfix: &str) -> String {
     let app_name = APP_NAME.read().unwrap().clone();
+    let tag = config_dir_ipc_tag();
     if is_service_ipc_postfix(postfix) {
-        format!("/tmp/{app_name}-service")
+        format!("/tmp/{app_name}{tag}-service")
     } else {
-        format!("/tmp/{app_name}-{uid}")
+        format!("/tmp/{app_name}{tag}-{uid}")
     }
 }
 
@@ -792,6 +866,11 @@ impl Config {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            // `--config-dir` replaces the whole root, so every file derived from
+            // `Config::path()` (configs, peers/, icons/) follows it.
+            if let Some(dir) = config_dir_override() {
+                return patch(dir.join(p));
+            }
             #[cfg(not(target_os = "macos"))]
             let org = "".to_owned();
             #[cfg(target_os = "macos")]
@@ -816,6 +895,14 @@ impl Config {
     /// See [`Self::get_home()`] for security considerations regarding `$HOME` usage.
     #[allow(unreachable_code)]
     pub fn log_path() -> PathBuf {
+        // A custom config root gets its logs in `<root>/logs`, so two instances on
+        // different roots do not write into one log directory.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(dir) = config_dir_override() {
+            let path = dir.join("logs");
+            std::fs::create_dir_all(&path).ok();
+            return path;
+        }
         #[cfg(target_os = "macos")]
         {
             if let Some(path) = dirs_next::home_dir().as_mut() {
@@ -852,8 +939,9 @@ impl Config {
             // where ServerName is either the name of a remote computer or a period, to specify the local computer.
             // https://docs.microsoft.com/en-us/windows/win32/ipc/pipe-names
             format!(
-                "\\\\.\\pipe\\{}\\query{}",
+                "\\\\.\\pipe\\{}{}\\query{}",
                 *APP_NAME.read().unwrap(),
+                config_dir_ipc_tag(),
                 postfix
             )
         }
@@ -870,7 +958,8 @@ impl Config {
                 ipc_parent_dir_for_uid(uid, postfix).into()
             };
             #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
-            let mut path: PathBuf = format!("/tmp/{}", *APP_NAME.read().unwrap()).into();
+            let mut path: PathBuf =
+                format!("/tmp/{}{}", *APP_NAME.read().unwrap(), config_dir_ipc_tag()).into();
             // Android stores IPC sockets under app-controlled directories. Create the IPC parent
             // dir and enforce the expected mode here. On other Unix platforms, `ipc_path()` is
             // intentionally side-effect free (no mkdir/chmod); callers should enforce directory and
